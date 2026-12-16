@@ -3,6 +3,72 @@ import time
 import json
 import os
 import sys
+import re
+
+def _chart_failure(token, status_code=None, response=None, exc=None):
+    """将图表失败归类且不保留完整响应，避免泄露敏感内容。"""
+    api_code = response.get("code") if isinstance(response, dict) else None
+    raw_msg = response.get("msg") or response.get("message") if isinstance(response, dict) else ""
+    msg = str(raw_msg or "")[:160]
+    if token:
+        msg = msg.replace(token, "<redacted>")
+    msg = re.sub(r"(?i)(api[_-]?token\s*[:=]\s*)\S+", r"\1<redacted>", msg)
+
+    if exc is not None:
+        category = "timeout" if isinstance(exc, requests.exceptions.Timeout) else "network_or_parse"
+    elif status_code == 429 or api_code == 429:
+        category = "rate_limited_429"
+    elif status_code == 503 or api_code == 503:
+        category = "unavailable_503"
+    elif status_code == 401 or api_code == 401:
+        category = "unauthorized_401"
+    elif status_code == 403 or api_code == 403:
+        category = "forbidden_403"
+    elif (status_code is not None and status_code >= 500) or (isinstance(api_code, int) and api_code >= 500):
+        category = "server_error_5xx"
+    elif status_code != 200:
+        category = f"http_{status_code}" if status_code is not None else "unknown"
+    else:
+        category = f"api_code_{api_code}"
+
+    return {
+        "category": category,
+        "http_status": status_code,
+        "api_code": api_code,
+        "message": msg,
+        "exception": type(exc).__name__ if exc is not None else "",
+    }
+
+def _request_chart(token, goods_id, cfg):
+    try:
+        resp = requests.post(
+            f"{API}/api/v1/info/chart", headers=HDR(token),
+            json={"good_id": str(goods_id), "key": cfg["key"], "platform": cfg["platform"],
+                  "period": cfg["period"], "style": "all_style"},
+            timeout=30,
+        )
+        status_code = getattr(resp, "status_code", None)
+        try:
+            payload = resp.json()
+        except ValueError:
+            payload = None
+        if status_code == 200 and isinstance(payload, dict) and payload.get("code") == 200:
+            return True, payload.get("data"), None
+        return False, None, _chart_failure(token, status_code=status_code, response=payload)
+    except Exception as exc:
+        return False, None, _chart_failure(token, exc=exc)
+
+def _record_chart_error(error_counts, error_samples, cfg, error):
+    category = error.get("category") or "unknown"
+    error_counts[category] = error_counts.get(category, 0) + 1
+    if len(error_samples) < 5:
+        sample = dict(error)
+        sample["data_key"] = cfg["data_key"]
+        error_samples.append(sample)
+
+def _print_chart_errors(error_counts):
+    if error_counts:
+        print(f"  chart失败分类: {json.dumps(error_counts, ensure_ascii=False, sort_keys=True)}")
 
 API = "https://api.csqaq.com"
 HDR = lambda token: {"ApiToken": token, "User-Agent": "Mozilla/5.0", "Content-Type": "application/json"}
@@ -52,30 +118,35 @@ def collect_item(text, token, goods_id=None):
     print(f"  bind: code={bind_r.get('code')}")
     if bind_r.get("code") != 200:
         print(f"  bind失败: {bind_r}")
-        return {"name": text, "chart_ok": 0, "chart_fail": 40, "error": "bind_failed"}
+        return {"name": text, "input_name": text, "chart_ok": 0, "chart_fail": 40, "error": "bind_failed"}
 
-    bind_ip_raw = bind_r.get("data", "")
+    bind_ip_raw = str(bind_r.get("data") or "")
     bind_ip = bind_ip_raw.split("\uff1a")[-1].strip() if "\uff1a" in bind_ip_raw else bind_ip_raw.strip()
     print(f"  绑定IP: {bind_ip}")
-    time.sleep(5)
+    time.sleep(3)
 
     name = text
 
     if not goods_id:
         print(f"[2/3] search...")
-        search_r = requests.get(f"{API}/api/v1/search/suggest?text={text}", headers=HDR(token), timeout=30).json()
-        if search_r.get("code") != 200:
+        try:
+            search_r = requests.get(
+                f"{API}/api/v1/search/suggest", params={"text": text}, headers=HDR(token), timeout=30
+            ).json()
+        except Exception as e:
+            return {"name": text, "input_name": text, "chart_ok": 0, "chart_fail": 40, "error": f"search_err: {type(e).__name__}"}
+        if not isinstance(search_r, dict) or search_r.get("code") != 200:
             print(f"  search失败: {search_r}")
-            return {"name": text, "chart_ok": 0, "chart_fail": 40, "error": "search_failed"}
+            return {"name": text, "input_name": text, "chart_ok": 0, "chart_fail": 40, "error": "search_failed"}
 
         search_data = search_r.get("data", [])
-        if not search_data:
-            return {"name": text, "chart_ok": 0, "chart_fail": 40, "error": "not_found"}
+        if not isinstance(search_data, list) or not search_data or not isinstance(search_data[0], dict):
+            return {"name": text, "input_name": text, "chart_ok": 0, "chart_fail": 40, "error": "not_found"}
 
-        normal = [it for it in search_data if "StatTrak" not in it.get("value", "")]
-        selected = normal[0] if normal else search_data[0]
-        goods_id = selected["id"]
-        name = selected["value"]
+        # 方案B：取消 StatTrak™ 采集过滤，采集所有饰品
+        selected = search_data[0]
+        goods_id = selected.get("id")
+        name = selected.get("value") or text
         print(f"  找到: {name} (id={goods_id})")
         time.sleep(1.1)
     else:
@@ -84,10 +155,12 @@ def collect_item(text, token, goods_id=None):
     print(f"[3/3] detail...")
     detail_data = None
     try:
-        detail_r = requests.get(f"{API}/api/v1/info/good?id={goods_id}", headers=HDR(token), timeout=30).json()
-        if detail_r.get("code") == 200:
+        detail_r = requests.get(
+            f"{API}/api/v1/info/good", params={"id": goods_id}, headers=HDR(token), timeout=30
+        ).json()
+        if isinstance(detail_r, dict) and detail_r.get("code") == 200:
             detail_data = detail_r.get("data")
-            if detail_data and detail_data.get("market_hash_name"):
+            if isinstance(detail_data, dict) and detail_data.get("market_hash_name"):
                 name = detail_data["market_hash_name"]
     except Exception:
         pass
@@ -97,38 +170,39 @@ def collect_item(text, token, goods_id=None):
     chart_data = {}
     chart_ok = 0
     chart_fail = 0
+    error_counts = {}
+    error_samples = []
 
     for i, cfg in enumerate(CHART_CONFIGS):
-        try:
-            r = requests.post(f"{API}/api/v1/info/chart", headers=HDR(token),
-                              json={"good_id": str(goods_id), "key": cfg["key"], "platform": cfg["platform"], "period": cfg["period"], "style": "all_style"}, timeout=30).json()
-            if r.get("code") == 200:
-                chart_data[cfg["data_key"]] = r.get("data")
-                chart_ok += 1
-            else:
-                chart_data[cfg["data_key"]] = None
-                chart_fail += 1
-        except Exception:
+        ok, data, error = _request_chart(token, goods_id, cfg)
+        if ok:
+            chart_data[cfg["data_key"]] = data
+            chart_ok += 1
+        else:
             chart_data[cfg["data_key"]] = None
             chart_fail += 1
+            _record_chart_error(error_counts, error_samples, cfg, error)
 
         if (i + 1) % 10 == 0:
             print(f"  [{i+1}/40] {chart_ok}OK/{chart_fail}FAIL")
         if i < len(CHART_CONFIGS) - 1:
-            time.sleep(1.2)
+            time.sleep(1.1)
 
     print(f"  结果: {chart_ok}OK/{chart_fail}FAIL ({chart_ok/40*100:.0f}%)")
+    _print_chart_errors(error_counts)
 
     return {
         "name": name,
+        "input_name": text,
         "goods_id": goods_id,
         "bind_ip": bind_ip,
         "detail": detail_data,
         "chart": chart_data,
         "chart_ok": chart_ok,
         "chart_fail": chart_fail,
+        "chart_error_counts": error_counts,
+        "chart_error_samples": error_samples,
     }
-
 
 def main():
     items = []
@@ -192,15 +266,15 @@ def collect_batch(items, token):
     if bind_r.get("code") != 200:
         print(f"  bind 失败: {bind_r.get('code')}")
         return [
-            {"name": it["name"], "goods_id": it.get("goods_id") or "",
+            {"name": it["name"], "input_name": it["name"], "goods_id": it.get("goods_id") or "",
              "chart_ok": 0, "chart_fail": 40, "error": "bind_failed"}
             for it in items
         ]
 
-    bind_ip_raw = bind_r.get("data", "")
+    bind_ip_raw = str(bind_r.get("data") or "")
     bind_ip = bind_ip_raw.split("\uff1a")[-1].strip() if "\uff1a" in bind_ip_raw else bind_ip_raw.strip()
     print(f"  绑定IP: {bind_ip}")
-    time.sleep(5)
+    time.sleep(3)
 
     results = []
     for idx, it in enumerate(items):
@@ -215,9 +289,13 @@ def collect_batch(items, token):
 
     total_ok = sum(r.get("chart_ok", 0) for r in results)
     total_fail = sum(r.get("chart_fail", 0) for r in results)
+    error_counts = {}
+    for result in results:
+        for category, count in (result.get("chart_error_counts") or {}).items():
+            error_counts[category] = error_counts.get(category, 0) + count
     print(f"\n  batch 汇总: {len(results)} item, chart {total_ok}OK/{total_fail}FAIL")
+    _print_chart_errors(error_counts)
     return results
-
 
 def _collect_one_in_batch(text, goods_id, token):
     """batch 内单个 item 的 search/detail/chart（共享 bind 已在外层完成）"""
@@ -226,19 +304,20 @@ def _collect_one_in_batch(text, goods_id, token):
     if not goods_id:
         print(f"  search...")
         try:
-            search_r = requests.get(f"{API}/api/v1/search/suggest?text={text}",
-                                    headers=HDR(token), timeout=30).json()
+            search_r = requests.get(
+                f"{API}/api/v1/search/suggest", params={"text": text}, headers=HDR(token), timeout=30
+            ).json()
         except Exception as e:
-            return {"name": text, "chart_ok": 0, "chart_fail": 40, "error": f"search_err: {type(e).__name__}"}
-        if search_r.get("code") != 200:
-            return {"name": text, "chart_ok": 0, "chart_fail": 40, "error": "search_failed"}
+            return {"name": text, "input_name": text, "chart_ok": 0, "chart_fail": 40, "error": f"search_err: {type(e).__name__}"}
+        if not isinstance(search_r, dict) or search_r.get("code") != 200:
+            return {"name": text, "input_name": text, "chart_ok": 0, "chart_fail": 40, "error": "search_failed"}
         sdata = search_r.get("data", [])
-        if not sdata:
-            return {"name": text, "chart_ok": 0, "chart_fail": 40, "error": "not_found"}
-        normal = [it for it in sdata if "StatTrak" not in it.get("value", "")]
-        selected = normal[0] if normal else sdata[0]
-        goods_id = selected["id"]
-        name = selected["value"]
+        if not isinstance(sdata, list) or not sdata or not isinstance(sdata[0], dict):
+            return {"name": text, "input_name": text, "chart_ok": 0, "chart_fail": 40, "error": "not_found"}
+        # 方案B：取消 StatTrak™ 采集过滤，采集所有饰品
+        selected = sdata[0]
+        goods_id = selected.get("id")
+        name = selected.get("value") or text
         print(f"  -> {name} (id={goods_id})")
         time.sleep(1.1)
     else:
@@ -247,11 +326,12 @@ def _collect_one_in_batch(text, goods_id, token):
     print(f"  detail...")
     detail_data = None
     try:
-        detail_r = requests.get(f"{API}/api/v1/info/good?id={goods_id}",
-                                headers=HDR(token), timeout=30).json()
-        if detail_r.get("code") == 200:
+        detail_r = requests.get(
+            f"{API}/api/v1/info/good", params={"id": goods_id}, headers=HDR(token), timeout=30
+        ).json()
+        if isinstance(detail_r, dict) and detail_r.get("code") == 200:
             detail_data = detail_r.get("data")
-            if detail_data and detail_data.get("market_hash_name"):
+            if isinstance(detail_data, dict) and detail_data.get("market_hash_name"):
                 name = detail_data["market_hash_name"]
     except Exception:
         pass
@@ -261,33 +341,32 @@ def _collect_one_in_batch(text, goods_id, token):
     chart_data = {}
     chart_ok = 0
     chart_fail = 0
+    error_counts = {}
+    error_samples = []
     for i, cfg in enumerate(CHART_CONFIGS):
-        try:
-            r = requests.post(f"{API}/api/v1/info/chart", headers=HDR(token),
-                              json={"good_id": str(goods_id), "key": cfg["key"],
-                                    "platform": cfg["platform"], "period": cfg["period"],
-                                    "style": "all_style"}, timeout=30).json()
-            if r.get("code") == 200:
-                chart_data[cfg["data_key"]] = r.get("data")
-                chart_ok += 1
-            else:
-                chart_data[cfg["data_key"]] = None
-                chart_fail += 1
-        except Exception:
+        ok, data, error = _request_chart(token, goods_id, cfg)
+        if ok:
+            chart_data[cfg["data_key"]] = data
+            chart_ok += 1
+        else:
             chart_data[cfg["data_key"]] = None
             chart_fail += 1
+            _record_chart_error(error_counts, error_samples, cfg, error)
         if i < len(CHART_CONFIGS) - 1:
-            time.sleep(1.2)
+            time.sleep(1.1)
 
+    _print_chart_errors(error_counts)
     return {
         "name": name,
+        "input_name": text,
         "goods_id": goods_id,
         "detail": detail_data,
         "chart": chart_data,
         "chart_ok": chart_ok,
         "chart_fail": chart_fail,
+        "chart_error_counts": error_counts,
+        "chart_error_samples": error_samples,
     }
-
 
 if __name__ == "__main__":
     main()
