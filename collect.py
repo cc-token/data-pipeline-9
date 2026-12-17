@@ -2,8 +2,13 @@ import requests
 import time
 import json
 import os
-import sys
 import re
+import sys
+import hashlib
+
+API = "https://api.csqaq.com"
+HDR = lambda token: {"ApiToken": token, "User-Agent": "Mozilla/5.0", "Content-Type": "application/json"}
+
 
 def _chart_failure(token, status_code=None, response=None, exc=None):
     """将图表失败归类且不保留完整响应，避免泄露敏感内容。"""
@@ -39,6 +44,7 @@ def _chart_failure(token, status_code=None, response=None, exc=None):
         "exception": type(exc).__name__ if exc is not None else "",
     }
 
+
 def _request_chart(token, goods_id, cfg):
     try:
         resp = requests.post(
@@ -58,6 +64,7 @@ def _request_chart(token, goods_id, cfg):
     except Exception as exc:
         return False, None, _chart_failure(token, exc=exc)
 
+
 def _record_chart_error(error_counts, error_samples, cfg, error):
     category = error.get("category") or "unknown"
     error_counts[category] = error_counts.get(category, 0) + 1
@@ -66,12 +73,10 @@ def _record_chart_error(error_counts, error_samples, cfg, error):
         sample["data_key"] = cfg["data_key"]
         error_samples.append(sample)
 
+
 def _print_chart_errors(error_counts):
     if error_counts:
         print(f"  chart失败分类: {json.dumps(error_counts, ensure_ascii=False, sort_keys=True)}")
-
-API = "https://api.csqaq.com"
-HDR = lambda token: {"ApiToken": token, "User-Agent": "Mozilla/5.0", "Content-Type": "application/json"}
 
 CHART_CONFIGS = []
 for pid, prefix in [[1, "buff"], [2, "yyyp"]]:
@@ -82,11 +87,58 @@ for pid, prefix in [[1, "buff"], [2, "yyyp"]]:
 TOKENS = [t.strip() for t in os.environ.get("CSQAQ_TOKENS", "").split(",") if t.strip()]
 
 
+def _token_fingerprint(token):
+    return hashlib.sha256((token or "").encode("utf-8")).hexdigest()[:16]
+
+
+def _bind_failure(token, response=None, exc=None):
+    """绑定失败分类；unauthorized 仅表示有明确 Token 失效证据。"""
+    response = response if isinstance(response, dict) else {}
+    status_code = response.get("http_status")
+    api_code = response.get("code")
+    raw_msg = response.get("msg") or response.get("message") or ""
+    msg = str(raw_msg)[:160]
+    if token:
+        msg = msg.replace(token, "<redacted>")
+    msg = re.sub(r"(?i)(api[_-]?token\s*[:=]\s*)\S+", r"\1<redacted>", msg)
+    lowered = msg.lower()
+    explicit_bad_token = bool(re.search(
+        r"令牌(?:失效|无效|过期|错误)|token\s*(?:is\s*)?(?:invalid|expired|revoked)|invalid\s+token",
+        lowered,
+    ))
+    if response.get("failure_kind") in {"network", "rate_limited", "server_error"}:
+        kind = response["failure_kind"]
+    elif exc is not None:
+        kind = "timeout" if isinstance(exc, requests.exceptions.Timeout) else "network"
+    elif api_code == 429 or status_code == 429:
+        kind = "rate_limited"
+    elif (isinstance(api_code, int) and api_code >= 500) or (status_code and status_code >= 500):
+        kind = "server_error"
+    elif (api_code in (401, 403) or status_code in (401, 403)) and explicit_bad_token:
+        kind = "unauthorized"
+    elif api_code in (401, 403) or status_code in (401, 403):
+        kind = "auth_rejected"
+    elif api_code == -1 or status_code is None:
+        kind = "network_or_unknown"
+    else:
+        kind = "rejected"
+    return {
+        "failure_kind": kind,
+        "api_code": api_code,
+        "http_status": status_code,
+        "message": msg,
+        "exception": type(exc).__name__ if exc is not None else "",
+    }
+
+
 def bind_with_retry(token, max_retries=3):
     """bind_local_ip，429频率限制时等待30s重试"""
+    r = {"code": -1, "msg": "unknown"}
     for attempt in range(max_retries + 1):
         try:
             r = requests.post(f"{API}/api/v1/sys/bind_local_ip", headers=HDR(token), timeout=30).json()
+            if not isinstance(r, dict):
+                return {"code": -1, "msg": f"invalid json: {type(r).__name__}"}
         except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as e:
             if attempt < max_retries:
                 print(f"  bind 网络错误({type(e).__name__}), 10s后重试 ({attempt+1}/{max_retries})...")
@@ -118,7 +170,9 @@ def collect_item(text, token, goods_id=None):
     print(f"  bind: code={bind_r.get('code')}")
     if bind_r.get("code") != 200:
         print(f"  bind失败: {bind_r}")
-        return {"name": text, "input_name": text, "chart_ok": 0, "chart_fail": 40, "error": "bind_failed"}
+        return {"name": text, "input_name": text, "chart_ok": 0, "chart_fail": 40,
+                "error": "bind_failed", "token_fingerprint": _token_fingerprint(token),
+                "bind_error": _bind_failure(token, response=bind_r)}
 
     bind_ip_raw = str(bind_r.get("data") or "")
     bind_ip = bind_ip_raw.split("\uff1a")[-1].strip() if "\uff1a" in bind_ip_raw else bind_ip_raw.strip()
@@ -204,6 +258,7 @@ def collect_item(text, token, goods_id=None):
         "chart_error_samples": error_samples,
     }
 
+
 def main():
     items = []
     text = ""
@@ -216,7 +271,7 @@ def main():
                 parsed = json.loads(sys.argv[i + 1])
                 if isinstance(parsed, list):
                     items = [{"name": str(it.get("name", "")), "goods_id": str(it.get("goods_id") or "")}
-                             for it in parsed if it.get("name")]
+                             for it in parsed if isinstance(it, dict) and it.get("name")]
             except (json.JSONDecodeError, TypeError) as e:
                 print(f"  [ERROR] --items-json 解析失败: {e}")
                 sys.exit(1)
@@ -225,7 +280,11 @@ def main():
         if arg == "--goods-id" and i + 1 < len(sys.argv):
             goods_id = sys.argv[i + 1]
         if arg == "--token-index" and i + 1 < len(sys.argv):
-            token_index = int(sys.argv[i + 1])
+            raw_idx = sys.argv[i + 1].strip()
+            try:
+                token_index = int(raw_idx) if raw_idx else 0
+            except ValueError:
+                token_index = 0
 
     if not items:
         if not text:
@@ -267,7 +326,9 @@ def collect_batch(items, token):
         print(f"  bind 失败: {bind_r.get('code')}")
         return [
             {"name": it["name"], "input_name": it["name"], "goods_id": it.get("goods_id") or "",
-             "chart_ok": 0, "chart_fail": 40, "error": "bind_failed"}
+             "chart_ok": 0, "chart_fail": 40, "error": "bind_failed",
+             "token_fingerprint": _token_fingerprint(token),
+             "bind_error": _bind_failure(token, response=bind_r)}
             for it in items
         ]
 
@@ -296,6 +357,7 @@ def collect_batch(items, token):
     print(f"\n  batch 汇总: {len(results)} item, chart {total_ok}OK/{total_fail}FAIL")
     _print_chart_errors(error_counts)
     return results
+
 
 def _collect_one_in_batch(text, goods_id, token):
     """batch 内单个 item 的 search/detail/chart（共享 bind 已在外层完成）"""
@@ -367,6 +429,7 @@ def _collect_one_in_batch(text, goods_id, token):
         "chart_error_counts": error_counts,
         "chart_error_samples": error_samples,
     }
+
 
 if __name__ == "__main__":
     main()
